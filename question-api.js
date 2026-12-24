@@ -1,7 +1,4 @@
-const AITUNNEL_MODELS = (process.env.AITUNNEL_MODELS || 'gpt-5.4,gpt-5.2,gpt-5,gpt-5-mini,gpt-4o,gpt-4o-mini')
-  .split(',')
-  .map((m) => m.trim())
-  .filter(Boolean);
+const { aiKey, requestAiText, notePaidFailure, notePaidSuccess } = require('./ai-request');
 
 const questionPool = {};
 
@@ -79,55 +76,108 @@ function answerLetterToIndex(letter) {
   return ['A', 'B', 'C', 'D'].indexOf(value);
 }
 
-function parseSyntheticQuestions(rawText, expectedCount) {
-  const text = String(rawText || '').replace(/\r/g, '').trim();
-  const solutionMarker = text.match(/\n\s*(?:={2,}\s*)?(?:LÖSUNGEN|LOESUNGEN|ANTWORTEN|SCHLÜSSEL|SCHLUESSEL|KEYS)(?:\s*={2,})?\s*\n/i);
-  if (!solutionMarker) return [];
+// ── Ответ модели: разбор с допуском отклонений от формата ──
+// Модели (gpt-6-luna в том числе) пишут задания не всегда «genau so»: с жирным шрифтом и
+// заголовками, «Lösungen:» с двоеточием, «1)» вместо «1.», ключом одной строкой. Раньше такой
+// ответ — уже оплаченный — целиком уходил в брак.
+function normalizeModelText(rawText) {
+  return String(rawText || '')
+    .replace(/\r/g, '')
+    .replace(/^[ \t]*```[^\n]*$/gm, '')
+    .replace(/\*\*|`/g, '')
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*[-*•][ \t]+(?=\(?[ABCD][).:]|\d{1,2}[.)]\s)/gim, '')
+    .replace(/^[ \t]*Aufgabe[ \t]+(\d{1,2})[ \t]*(?:[:.)][ \t]*|$)/gim, '$1. ')
+    .trim();
+}
 
-  const tasksText = text.slice(0, solutionMarker.index).replace(/^\s*(?:={2,}\s*)?AUFGABEN(?:\s*={2,})?\s*/i, '').trim();
-  const keysText = text.slice(solutionMarker.index + solutionMarker[0].length).trim();
+// Начало раздела ответов. Строка «Antworten Sie …» в тексте задания им не считается.
+const SOLUTION_MARKER =
+  /\n[ \t]*(?:={2,}[ \t]*)?(?:LÖSUNGEN|LOESUNGEN|LÖSUNGSSCHLÜSSEL|LOESUNGSSCHLUESSEL|ANTWORTEN|ANTWORTSCHLÜSSEL|SCHLÜSSEL|SCHLUESSEL|KEYS)\b[ \t]*(?:\([^)\n]*\))?[ \t]*[:=]?[ \t]*(?:={2,})?(?=[ \t]*(?:\n|$|\d))/i;
+// «1: A = текст», «1. B) текст», «1 – C».
+const KEY_LINE =
+  /(?:^|\n)\s*(\d{1,2})\s*[.):=\-–—]\s*\(?([ABCD])\b\)?(?:\s*[=:\-–—]?\s*(.+?))?\s*(?=\n|$)/gi;
+// «1-A, 2-C, 3-B» одной строкой.
+const KEY_COMPACT = /(\d{1,2})\s*[.):=\-–—]\s*\(?([ABCD])\b/gi;
+// Решение в самом задании: «Lösung: C», «Richtige Antwort: B) текст». «Antwort: — Ja» — реплика.
+const INLINE_KEY =
+  /^(?:Lösung|Loesung|Richtige Antwort|Antwort)\s*:\s*\(?([ABCD])\b\)?(?:\s*[=:\-–—]?\s*(.+))?$/i;
+
+function makeAnswerKey(letter, answer) {
+  const index = answerLetterToIndex(letter);
+  if (index < 0) return null;
+  const answerText = String(answer || '').replace(/^\(?[ABCD]\)\s*/i, '').trim();
+  return { index, answerText: /^[,;]/.test(answerText) ? '' : answerText };
+}
+
+function readAnswerKeys(keysText) {
   const keyMap = new Map();
-  const keyRegex = /(?:^|\n)\s*(\d{1,2})\s*[\.\):=-]\s*([ABCD])(?:\s*=\s*(.+?))?\s*(?=\n|$)/gi;
-  let keyMatch;
-  while ((keyMatch = keyRegex.exec(keysText))) {
-    const number = Number(keyMatch[1]);
-    const index = answerLetterToIndex(keyMatch[2]);
-    if (number > 0 && index >= 0) {
-      keyMap.set(number, {
-        index,
-        answerText: keyMatch[3] ? keyMatch[3].trim() : ''
-      });
-    }
+  for (const match of keysText.matchAll(KEY_LINE)) {
+    const key = makeAnswerKey(match[2], match[3]);
+    if (Number(match[1]) > 0 && key) keyMap.set(Number(match[1]), key);
   }
+  for (const match of keysText.matchAll(KEY_COMPACT)) {
+    const key = makeAnswerKey(match[2], '');
+    if (Number(match[1]) > 0 && key && !keyMap.has(Number(match[1]))) keyMap.set(Number(match[1]), key);
+  }
+  return keyMap;
+}
+
+function inlineAnswerKey(lines) {
+  for (const line of lines) {
+    const match = line.match(INLINE_KEY);
+    if (match) return makeAnswerKey(match[1], match[2]);
+  }
+  return null;
+}
+
+// Начало ответа модели одной строкой — для журнала и ответа API.
+function answerSnippet(text, max = 1200) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+
+function parseSyntheticQuestions(rawText, expectedCount) {
+  const text = normalizeModelText(rawText);
+  const solutionMarker = text.match(SOLUTION_MARKER);
+  // Без раздела ответов задания всё равно разбираются: ответ может стоять в задании.
+  const markerAt = solutionMarker ? solutionMarker.index : text.length;
+
+  const tasksText = text.slice(0, markerAt).replace(/^\s*(?:={2,}\s*)?AUFGABEN\b[ \t]*:?(?:\s*={2,})?\s*/i, '').trim();
+  const keysText = (solutionMarker ? text.slice(markerAt + solutionMarker[0].length) : '').trim();
+  const keyMap = readAnswerKeys(keysText);
 
   const blocks = tasksText
-    .split(/\n(?=\s*\d{1,2}\.\s+)/)
+    .split(/\n(?=\s*\d{1,2}[.)]\s+)/)
     .map((block) => block.trim())
     .filter(Boolean);
 
   const parsed = [];
   for (const block of blocks) {
-    const numberMatch = block.match(/^\s*(\d{1,2})\.\s*(.*)$/m);
+    const numberMatch = block.match(/^\s*(\d{1,2})[.)]\s*(.*)$/m);
     if (!numberMatch) continue;
 
     const number = Number(numberMatch[1]);
-    const key = keyMap.get(number);
-    if (!key) continue;
+    let key = keyMap.get(number) || null;
 
     const lines = block.split('\n').map((line) => line.trim()).filter(Boolean);
     const optionLines = [];
     const bodyLines = [];
     for (const line of lines) {
-      const optionMatch = line.match(/^([ABCD])[\)\.:]\s*(.+)$/i);
+      const optionMatch = line.match(/^\(?([ABCD])[).:]\s*(.+)$/i);
       if (optionMatch) {
         optionLines.push({
           label: optionMatch[1].toUpperCase(),
           value: optionMatch[2].trim()
         });
-      } else if (!/^\d{1,2}\.\s*$/.test(line)) {
-        bodyLines.push(line.replace(/^\d{1,2}\.\s*/, '').trim());
+      } else if (!/^\d{1,2}[.)]\s*$/.test(line)) {
+        bodyLines.push(line.replace(/^\d{1,2}[.)]\s*/, '').trim());
       }
     }
+
+    if (!key) key = inlineAnswerKey(bodyLines);
+    if (!key) continue;
 
     if (optionLines.length !== 4) continue;
     const orderedOptions = ['A', 'B', 'C', 'D'].map((label) => optionLines.find((option) => option.label === label)?.value || '');
@@ -169,7 +219,13 @@ function parseJsonQuestions(rawText) {
   const text = String(rawText || '').trim();
   const jsonMatch = text.match(/\[[\s\S]*\]/);
   const jsonStr = jsonMatch ? jsonMatch[0] : text;
-  const parsed = JSON.parse(jsonStr);
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonStr);
+  } catch {
+    // Не JSON — не ошибка сервера, а негодный (но оплаченный) ответ: его учитывает вызывающий код.
+    return [];
+  }
   return Array.isArray(parsed) ? parsed.filter(isValidQuestion) : [];
 }
 
@@ -222,27 +278,6 @@ LOESUNGEN
 Schreibe jetzt den vollständigen Block mit ${questionsCount} Aufgaben und danach den Lösungen.`;
 }
 
-let aitunnelClient = null;
-let aitunnelClientError = null;
-
-async function getAitunnelClient() {
-  if (!process.env.AITUNNEL_API_KEY) return null;
-  if (aitunnelClient) return aitunnelClient;
-  if (aitunnelClientError) throw aitunnelClientError;
-
-  try {
-    const openaiModule = await import('openai');
-    const OpenAI = openaiModule.default || openaiModule.OpenAI;
-    aitunnelClient = new OpenAI({
-      apiKey: process.env.AITUNNEL_API_KEY,
-      baseURL: 'https://api.aitunnel.ru/v1',
-    });
-    return aitunnelClient;
-  } catch (error) {
-    aitunnelClientError = error;
-    throw error;
-  }
-}
 
 async function readJsonBody(req, limit = 1024 * 1024) {
   let size = 0;
@@ -295,15 +330,7 @@ async function handleGenerateQuestions(req, res) {
     return;
   }
 
-  let client;
-  try {
-    client = await getAitunnelClient();
-  } catch (error) {
-    sendJson(res, 500, { error: 'OpenAI SDK is not available', detail: error.message });
-    return;
-  }
-
-  if (!client) {
+  if (!aiKey()) {
     sendJson(res, 503, { error: 'AITUNNEL_API_KEY is not configured' });
     return;
   }
@@ -369,31 +396,11 @@ Regeln für Lückenübungen:
     topicRule
   });
 
-  const errors = [];
-  let text = null;
-
-  for (const model of AITUNNEL_MODELS) {
-    try {
-      const completion = await client.chat.completions.create({
-        model,
-        max_tokens: 8192,
-        messages: [{ role: 'user', content: prompt }],
-      });
-      const content = completion.choices?.[0]?.message?.content;
-      if (content && content.trim()) {
-        text = content.trim();
-        break;
-      }
-      errors.push(`${model}: empty response`);
-    } catch (err) {
-      const detail = err?.message || String(err);
-      errors.push(`${model}: ${detail}`);
-      console.error(`AI Tunnel error on model ${model}:`, detail);
-    }
-  }
-
-  if (!text) {
-    sendJson(res, 502, { error: 'AI Tunnel: all models failed', detail: errors.join(' | ') });
+  let text;
+  try {
+    text = await requestAiText(prompt, 8192);
+  } catch (error) {
+    sendJson(res, error.statusCode || 502, { error: error.message || 'AI request failed' });
     return;
   }
 
@@ -404,8 +411,9 @@ Regeln für Lückenübungen:
     }
 
     if (!valid.length) {
-      console.error('No valid questions parsed. Raw text:', text.slice(0, 500));
-      sendJson(res, 502, { error: 'No valid synthetic questions in LLM response' });
+      console.error('No valid questions parsed. Raw text:', answerSnippet(text, 600));
+      notePaidFailure('unreadable answer');
+      sendJson(res, 502, { error: 'No valid synthetic questions in LLM response', detail: answerSnippet(text) });
       return;
     }
 
@@ -414,9 +422,11 @@ Regeln für Lückenübungen:
       questionPool[cacheKey].push(...valid.slice(questionsCount));
     }
 
+    notePaidSuccess();
     sendJson(res, 200, { questions: valid.slice(0, questionsCount) });
   } catch (err) {
-    console.error('Synthetic parse error:', err.message, 'Raw text:', text.slice(0, 500));
+    console.error('Synthetic parse error:', err.message, 'Raw text:', answerSnippet(text, 600));
+    notePaidFailure('parse error');
     sendJson(res, 502, { error: 'Failed to parse LLM response', detail: err.message });
   }
 }
