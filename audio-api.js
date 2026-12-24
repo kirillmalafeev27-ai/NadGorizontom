@@ -1,26 +1,12 @@
 const audioQuestionPool = Object.create(null);
 const ttsAudioCache = new Map();
 
-const DEFAULT_MODELS = 'gpt-5.4,gpt-5.2,gpt-5,gpt-5-mini,gpt-4o,gpt-4o-mini';
-const AI_MODELS = (process.env.AITUNNEL_MODELS || DEFAULT_MODELS)
-  .split(',')
-  .map((model) => model.trim())
-  .filter(Boolean);
+const { aiKey, requestAiText, notePaidFailure, notePaidSuccess, answerSnippet } = require('./ai-request');
 
 const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY || process.env.ELEVEN_API_KEY || '';
 const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID || '21m00Tcm4TlvDq8ikWAM';
 const ELEVENLABS_MODEL_ID = process.env.ELEVENLABS_MODEL_ID || 'eleven_turbo_v2_5';
 const TTS_CACHE_LIMIT = Math.max(1, Number(process.env.TTS_CACHE_LIMIT) || 180);
-
-function aiKey() {
-  return process.env.AITUNNEL_API_KEY || process.env.OPENAI_API_KEY || '';
-}
-
-function aiBaseUrl() {
-  if (process.env.AI_BASE_URL) return process.env.AI_BASE_URL.replace(/\/$/, '');
-  if (process.env.OPENAI_BASE_URL) return process.env.OPENAI_BASE_URL.replace(/\/$/, '');
-  return process.env.AITUNNEL_API_KEY ? 'https://api.aitunnel.ru/v1' : 'https://api.openai.com/v1';
-}
 
 async function readJsonBody(req, limit = 1024 * 1024) {
   let size = 0;
@@ -105,7 +91,13 @@ function normalizeAudioQuestion(raw, level, lexicalTopic) {
 function parseAudioQuestions(rawText, expectedCount, level, lexicalTopic) {
   const text = String(rawText || '').trim();
   const jsonMatch = text.match(/\[[\s\S]*\]/);
-  const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
+  } catch {
+    // Не JSON — негодный, но оплаченный ответ: его учитывает обработчик.
+    return [];
+  }
   if (!Array.isArray(parsed)) return [];
   return parsed
     .map((item) => normalizeAudioQuestion(item, level, lexicalTopic))
@@ -135,50 +127,6 @@ Output only a JSON array, no Markdown:
 [{"audioText":"Ich hole das Rezept in der Apotheke ab.","options":["...","...","...","..."],"correct":0}]
 
 Write exactly ${questionsCount} objects now.`;
-}
-
-async function requestAiText(prompt, maxTokens) {
-  const key = aiKey();
-  if (!key) {
-    const error = new Error('AITUNNEL_API_KEY is not configured');
-    error.statusCode = 503;
-    throw error;
-  }
-
-  const errors = [];
-  for (const model of AI_MODELS) {
-    try {
-      const response = await fetch(`${aiBaseUrl()}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model,
-          max_tokens: maxTokens,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-      });
-
-      const bodyText = await response.text();
-      if (!response.ok) {
-        errors.push(`${model}: HTTP ${response.status} ${bodyText.slice(0, 220)}`);
-        continue;
-      }
-
-      const data = JSON.parse(bodyText);
-      const content = data.choices?.[0]?.message?.content;
-      if (content && content.trim()) return content.trim();
-      errors.push(`${model}: empty response`);
-    } catch (error) {
-      errors.push(`${model}: ${error?.message || String(error)}`);
-    }
-  }
-
-  const error = new Error(`AI Tunnel: all models failed: ${errors.join(' | ')}`);
-  error.statusCode = 502;
-  throw error;
 }
 
 function putTtsCache(key, entry) {
@@ -228,7 +176,9 @@ async function handleGenerateAudioQuestions(req, res) {
     const text = await requestAiText(prompt, 4096);
     const valid = parseAudioQuestions(text, Math.max(questionsCount, 10), level, lexicalTopic);
     if (!valid.length) {
-      sendJson(res, 502, { error: 'No valid audio questions in LLM response' });
+      console.warn(`[audio] ${level}: unreadable AI answer: ${answerSnippet(text, 600)}`);
+      notePaidFailure('unreadable audio answer');
+      sendJson(res, 502, { error: 'No valid audio questions in LLM response', detail: answerSnippet(text) });
       return;
     }
 
@@ -236,6 +186,7 @@ async function handleGenerateAudioQuestions(req, res) {
       if (!audioQuestionPool[cacheKey]) audioQuestionPool[cacheKey] = [];
       audioQuestionPool[cacheKey].push(...valid.slice(questionsCount));
     }
+    notePaidSuccess();
     sendJson(res, 200, { questions: valid.slice(0, questionsCount) });
   } catch (error) {
     sendJson(res, error.statusCode || 502, { error: error.message || 'Failed to generate audio questions' });
